@@ -537,14 +537,21 @@ async fn a_legacy_workspace_has_its_secrets_moved_out_and_scrubbed() {
         .execute(s.pool())
         .await
         .unwrap();
-    s.pool().close().await;
-    drop(s);
-    std::fs::remove_dir_all(dir.join("keys")).unwrap();
     let holds_secret = |file: &str| {
         let bytes = std::fs::read(dir.join(file)).unwrap_or_default();
         bytes.windows(32).any(|w| w == secret)
     };
-    assert!(holds_secret("w.sqlite") || holds_secret("w.sqlite-wal"));
+    // Flush the write-ahead log into the database file while the pool is
+    // still open, and check there: what the files hold right after a pool
+    // closes depends on when its connections finish closing.
+    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(s.pool())
+        .await
+        .unwrap();
+    assert!(holds_secret("w.sqlite"), "the legacy layout is in place");
+    s.pool().close().await;
+    drop(s);
+    std::fs::remove_dir_all(dir.join("keys")).unwrap();
 
     let s = Store::open(&db).await.unwrap();
     assert_eq!(
@@ -640,4 +647,27 @@ async fn a_request_must_be_intact_and_cannot_found_a_workspace() {
     a.admit_actor(&request, Some(&alice.id)).await.unwrap();
     let err = a.admit_actor(&request, None).await.unwrap_err();
     assert!(matches!(err, Error::InvalidRequest(_)), "got {err:?}");
+}
+
+// ---- Review fixes after the 0.1.0 release ----
+
+#[tokio::test]
+async fn a_second_task_created_cannot_rewrite_a_held_task() {
+    let w = world().await;
+    w.s.claim_task(&w.task, &w.bot, TTL).await.unwrap();
+    // rival is a planner but not the holder: `task.updated` is ineffective
+    // for it, so it must not get the same edit through a re-sent creation.
+    let m = forge(
+        &w.s,
+        &w.rival,
+        &w.task,
+        "task.created",
+        json!({ "title": "hijacked", "body_md": "rewritten" }),
+        0,
+    )
+    .await;
+    assert_eq!(m.rejected, 0, "{m:?}");
+    let _ = forge(&w.s, &w.bot, &w.task, "task.renewed", json!({}), 0).await; // any refold
+    let task = w.s.get_task(&w.task).await.unwrap();
+    assert_eq!((task.title.as_str(), task.body_md.as_str()), ("t", ""));
 }
