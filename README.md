@@ -22,7 +22,8 @@ cargo install rstasks-mcp rstasks-server rstasks-tui
 ```
 
 The `RSTASK_*` environment variables and `.rstask` workspace directory retain
-their existing names for compatibility.
+their existing names for compatibility. See `CHANGELOG.md` for release history
+and `Sprints/sprint-09/` for the `0.2.0` release plan, UAT and report.
 
 ## Quick start
 
@@ -30,7 +31,7 @@ their existing names for compatibility.
 cargo build --workspace
 cargo run -p rstasks -- init
 ACTOR=$(cargo run -q -p rstasks -- actor new alice --kind human | jq -r .id)
-TASK=$(cargo run -q -p rstasks -- task new "hello world" --actor "$ACTOR" | jq -r .id)
+TASK=$(cargo run -q -p rstasks -- task new "hello world" --actor "$ACTOR")
 cargo run -p rstasks -- task claim "$TASK" --actor "$ACTOR"
 cargo run -p rstasks -- task submit "$TASK" --actor "$ACTOR"
 cargo run -p rstasks -- task approve "$TASK" --actor "$ACTOR"
@@ -44,8 +45,9 @@ curl -s http://127.0.0.1:7700/api/board | jq
 ## Invariants (enforced in rstasks-core, regardless of interface)
 
 - **Claim = atomic lock with TTL.** At most one active claim per task; the
-  holder extends it with `task renew`; stale claims are swept on every read
-  and write; humans can force-release.
+  holder extends it with `task renew` or `actor heartbeat`. Expired tasks remain
+  re-claimable but appear in a separate `expired` board section with holder and
+  expiry time. Humans can force-release.
 - **Workflow gate:** `queue → work → review → done`. Only the claim holder
   submits (`--summary`, `--ref`, `--evidence` go to the reviewer); a rejection
   carries a `--reason`. Agents cannot self-approve.
@@ -62,7 +64,47 @@ curl -s http://127.0.0.1:7700/api/board | jq
 - **Authority on sync:** the same rules are applied to every merged event; a
   bundle from a workspace with a different root is refused.
 - **Event log:** every claim/update/transition is appended immutably in the
-  same transaction as the mutation.
+  same transaction as the mutation. `task note` appends signed progress without
+  changing status; review relays are recorded on the verdict event.
+
+## Long-running work and scripting
+
+Set a workspace-appropriate claim lifetime in `config.toml` (or set
+`RSTASK_CLAIM_TTL_SECS`):
+
+```toml
+[claims]
+default_ttl_secs = 28800  # 8 hours
+```
+
+Run a heartbeat in a separate process, with an interval below the TTL. It
+renews every live claim held by that actor with signed events:
+
+```sh
+rstasks actor heartbeat "$BOT" --every 900 --ttl-secs 28800
+rstasks task note "$TASK" --actor "$BOT" "Fold 3/10 done" --ref runs/fold-3.json
+rstasks board --since 1h
+```
+
+The board shows active holders and expiry, expired holders, latest notes and
+last-event age. `task show` includes the same activity and the review audit
+trail. Commands accept an unambiguous 8-character task-id prefix. `task new`
+prints only the new id by default (`--format json` restores the full object);
+`submit`, `approve` and `reject` print one-line confirmations (`--format json`
+is also available).
+
+For a human decision relayed by an agent, make the relay explicit instead of
+silently signing as the human:
+
+```sh
+rstasks task approve "$TASK" --actor "$HUMAN" \
+  --relayed-by "$BOT" --relay-ref "chat:message-42"
+```
+
+Approval and rejection record the relay and reference. A relay is the human
+signer's declaration, not a countersignature by the agent. Agents must never
+receive the human key directory; give each agent a directory containing only
+its own key.
 
 ## Agents (MCP)
 
@@ -80,10 +122,12 @@ rstasks-mcp --actor "$BOT" --keys ~/agents/bot   # or RSTASK_ACTOR / RSTASK_AUTH
 ```
 
 Tools: `claim_next` (atomically take the next task — highest priority, then
-oldest), `task_renew`, `task_complete`, `task_release`, `task_get`, `tasks_list`,
-`board_state`, `task_create`, `task_update`, `task_block`, `task_unblock`,
-`task_protect`, `task_claim`, `task_approve` (needs `submission`), `task_reject`. Errors come back as tool errors
-carrying core's message.
+oldest), `task_renew`, `task_note`, `task_complete`, `task_release`, `task_get`,
+`tasks_list`, `board_state` (includes expired claims and notes), `task_create`,
+`task_update`, `task_block`, `task_unblock`, `task_protect`, `task_claim`,
+`task_approve` (needs `submission`), `task_reject`. Review tools accept optional
+`relayed_by` and `relay_ref`. Errors come back as tool errors carrying core's
+message.
 
 ## Tests
 

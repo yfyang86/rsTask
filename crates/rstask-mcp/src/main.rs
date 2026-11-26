@@ -13,7 +13,7 @@ use clap::Parser;
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
 use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{schemars, tool, tool_handler, tool_router, ServerHandler, ServiceExt};
-use rstasks_core::{Actor, Config, Store, Submission, TaskStatus};
+use rstasks_core::{Actor, Config, ReviewRelay, Store, Submission, TaskStatus};
 use serde::{Deserialize, Serialize};
 
 #[derive(Parser)]
@@ -40,9 +40,6 @@ struct Cli {
     #[arg(long)]
     keys: Option<PathBuf>,
 }
-
-/// Default claim TTL, as in the CLI: 15 min.
-const DEFAULT_TTL_SECS: u64 = 900;
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -72,21 +69,21 @@ struct ListArgs {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct IdArgs {
-    /// Task id.
+    /// Full task id or an unambiguous prefix of at least 8 hex characters.
     id: String,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct TtlArgs {
-    /// Claim lifetime in seconds (default 900). Renew before it runs out.
+    /// Claim lifetime in seconds (default: claims.default_ttl_secs).
     ttl_secs: Option<u64>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct ClaimArgs {
-    /// Task id.
+    /// Full task id or an unambiguous prefix of at least 8 hex characters.
     id: String,
-    /// Claim lifetime in seconds (default 900). Renew before it runs out.
+    /// Claim lifetime in seconds (default: claims.default_ttl_secs).
     ttl_secs: Option<u64>,
 }
 
@@ -130,11 +127,25 @@ struct CompleteArgs {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+struct NoteArgs {
+    /// Task id.
+    id: String,
+    /// Progress detail for humans and other agents.
+    text: String,
+    /// Optional commit, PR or file references.
+    refs: Option<Vec<String>>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
 struct ApproveArgs {
     /// Task id.
     id: String,
     /// `submission.id` from task_get: the submission you reviewed.
     submission: String,
+    /// Agent relaying this human decision; requires relay_ref.
+    relayed_by: Option<String>,
+    /// Chat or message reference for the relay.
+    relay_ref: Option<String>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -143,10 +154,10 @@ struct RejectArgs {
     id: String,
     /// What must change, for whoever picks the task up next.
     reason: String,
-}
-
-fn ttl(secs: Option<u64>) -> Duration {
-    Duration::from_secs(secs.unwrap_or(DEFAULT_TTL_SECS))
+    /// Agent relaying this human decision; requires relay_ref.
+    relayed_by: Option<String>,
+    /// Chat or message reference for the relay.
+    relay_ref: Option<String>,
 }
 
 /// Core results become tool results: JSON text on success, core's own
@@ -159,24 +170,46 @@ fn reply<T: Serialize>(result: rstasks_core::Result<T>) -> CallToolResult {
     }
 }
 
+fn review_relay(
+    relayed_by: Option<String>,
+    relay_ref: Option<String>,
+) -> rstasks_core::Result<Option<ReviewRelay>> {
+    match (relayed_by, relay_ref) {
+        (None, None) => Ok(None),
+        (Some(by), Some(reference)) => Ok(Some(ReviewRelay { by, reference })),
+        (Some(_), None) => Err(rstasks_core::Error::InvalidRelay(
+            "relay_ref is required with relayed_by".into(),
+        )),
+        (None, Some(_)) => Err(rstasks_core::Error::InvalidRelay(
+            "relayed_by is required with relay_ref".into(),
+        )),
+    }
+}
+
 struct Server {
     store: Store,
     actor: Actor,
+    default_ttl: Duration,
     tool_router: ToolRouter<Self>,
 }
 
 #[tool_router(router = tool_router)]
 impl Server {
-    fn new(store: Store, actor: Actor) -> Self {
+    fn new(store: Store, actor: Actor, default_ttl: Duration) -> Self {
         Self {
             store,
             actor,
+            default_ttl,
             tool_router: Self::tool_router(),
         }
     }
 
     fn me(&self) -> &str {
         &self.actor.id
+    }
+
+    fn ttl(&self, secs: Option<u64>) -> Duration {
+        secs.map(Duration::from_secs).unwrap_or(self.default_ttl)
     }
 
     #[tool(description = "List tasks, highest priority first; optionally one status only.")]
@@ -191,12 +224,14 @@ impl Server {
         reply(self.store.task_detail(&a.id).await)
     }
 
-    #[tool(description = "The board: tasks grouped by status (queue, work, review, done).")]
+    #[tool(
+        description = "Detailed board grouped by status, with expired claims, holders, latest notes and last-event times."
+    )]
     async fn board_state(&self) -> CallToolResult {
-        let board = self.store.board_state().await.map(|columns| {
+        let board = self.store.board_details(None).await.map(|columns| {
             columns
                 .into_iter()
-                .map(|(status, tasks)| (status.to_string(), serde_json::json!(tasks)))
+                .map(|column| (column.status, serde_json::json!(column.tasks)))
                 .collect::<serde_json::Map<_, _>>()
         });
         reply(board)
@@ -207,7 +242,11 @@ impl Server {
     )]
     async fn claim_next(&self, Parameters(a): Parameters<TtlArgs>) -> CallToolResult {
         let detail = async {
-            match self.store.claim_next(self.me(), ttl(a.ttl_secs)).await? {
+            match self
+                .store
+                .claim_next(self.me(), self.ttl(a.ttl_secs))
+                .await?
+            {
                 Some(claim) => self.store.task_detail(&claim.task_id).await.map(Some),
                 None => Ok(None),
             }
@@ -219,7 +258,7 @@ impl Server {
     async fn task_claim(&self, Parameters(a): Parameters<ClaimArgs>) -> CallToolResult {
         let detail = async {
             self.store
-                .claim_task(&a.id, self.me(), ttl(a.ttl_secs))
+                .claim_task(&a.id, self.me(), self.ttl(a.ttl_secs))
                 .await?;
             self.store.task_detail(&a.id).await
         };
@@ -232,7 +271,7 @@ impl Server {
     async fn task_renew(&self, Parameters(a): Parameters<ClaimArgs>) -> CallToolResult {
         reply(
             self.store
-                .renew_claim(&a.id, self.me(), ttl(a.ttl_secs))
+                .renew_claim(&a.id, self.me(), self.ttl(a.ttl_secs))
                 .await,
         )
     }
@@ -316,12 +355,27 @@ impl Server {
     }
 
     #[tool(
-        description = "Approve a task in review (review -> done), naming the submission you reviewed (submission.id from task_get). Refused if it was resubmitted since, if it is your own submission, or if the task is protected (humans only)."
+        description = "Append a signed progress note with optional references; does not change task status."
     )]
-    async fn task_approve(&self, Parameters(a): Parameters<ApproveArgs>) -> CallToolResult {
+    async fn task_note(&self, Parameters(a): Parameters<NoteArgs>) -> CallToolResult {
         reply(
             self.store
-                .approve(&a.id, self.me(), Some(&a.submission))
+                .add_note(&a.id, self.me(), &a.text, &a.refs.unwrap_or_default())
+                .await,
+        )
+    }
+
+    #[tool(
+        description = "Approve a task in review, naming the submission reviewed. Human decisions may name the relaying agent and a message reference."
+    )]
+    async fn task_approve(&self, Parameters(a): Parameters<ApproveArgs>) -> CallToolResult {
+        let relay = match review_relay(a.relayed_by, a.relay_ref) {
+            Ok(relay) => relay,
+            Err(error) => return reply::<()>(Err(error)),
+        };
+        reply(
+            self.store
+                .approve_with_relay(&a.id, self.me(), Some(&a.submission), relay)
                 .await,
         )
     }
@@ -333,11 +387,17 @@ impl Server {
         reply(self.store.protect_task(&a.id, self.me()).await)
     }
 
-    #[tool(description = "Send a task in review back to the queue, with the reason.")]
+    #[tool(
+        description = "Send a task in review back to the queue, with the reason and optional human-review relay metadata."
+    )]
     async fn task_reject(&self, Parameters(a): Parameters<RejectArgs>) -> CallToolResult {
+        let relay = match review_relay(a.relayed_by, a.relay_ref) {
+            Ok(relay) => relay,
+            Err(error) => return reply::<()>(Err(error)),
+        };
         reply(
             self.store
-                .request_changes(&a.id, self.me(), &a.reason)
+                .request_changes_with_relay(&a.id, self.me(), &a.reason, relay)
                 .await,
         )
     }
@@ -354,7 +414,7 @@ impl ServerHandler for Server {
             .with_instructions(format!(
                 "RsTasks workspace. You act as {:?} actor \"{}\" ({}), roles: {}. \
                  Planner: task_create (parent for subtasks), task_block, task_update, task_protect. \
-                 Worker: claim_next -> task_renew while working -> task_complete. \
+                 Worker: claim_next -> task_note for progress and task_renew for liveness -> task_complete. \
                  Reviewer: tasks_list status=review -> task_get -> task_approve or task_reject.",
                 self.actor.kind, self.actor.name, self.actor.id, self.actor.roles
             ))
@@ -369,6 +429,7 @@ async fn main() -> anyhow::Result<()> {
         .or_else(|| std::env::var("RSTASK_ACTOR").ok())
         .ok_or_else(|| anyhow::anyhow!("no actor: pass --actor <id> or set RSTASK_ACTOR"))?;
     let cfg = Config::load(cli.config.as_deref())?;
+    let default_ttl = Duration::from_secs(cfg.claims.default_ttl_secs);
     let db = cli.db.unwrap_or(cfg.storage.db_path);
     let store = match cli.keys.or(cfg.auth.key_dir) {
         Some(keys) => Store::open_with_keys(&db, &keys).await?,
@@ -377,7 +438,7 @@ async fn main() -> anyhow::Result<()> {
     let actor = store.get_actor(&actor_id).await?;
 
     // stdout carries the protocol; anything for humans goes to stderr.
-    let service = Server::new(store, actor)
+    let service = Server::new(store, actor, default_ttl)
         .serve(rmcp::transport::stdio())
         .await?;
     service.waiting().await?;

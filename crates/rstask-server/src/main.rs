@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use axum::{extract::State, http::StatusCode, response::Json, routing::get, Router};
-use rstasks_core::{Config, Store, Task, TaskStatus};
+use rstasks_core::{BoardColumn, Config, Store, Task};
 use serde::Serialize;
 
 #[derive(Clone)]
@@ -19,12 +19,6 @@ struct AppState {
 struct Health {
     ok: bool,
     version: &'static str,
-}
-
-#[derive(Serialize)]
-struct BoardColumn {
-    status: TaskStatus,
-    tasks: Vec<Task>,
 }
 
 #[tokio::main]
@@ -79,16 +73,9 @@ async fn get_task(
 }
 
 async fn board(State(st): State<AppState>) -> Result<Json<Vec<BoardColumn>>, StatusCode> {
-    let columns = st
-        .store
-        .board_state()
+    st.store
+        .board_details(None)
         .await
-        .map(|board| {
-            board
-                .into_iter()
-                .map(|(status, tasks)| BoardColumn { status, tasks })
-                .collect::<Vec<_>>()
-        })
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(columns))
+        .map(Json)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }

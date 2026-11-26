@@ -149,6 +149,7 @@ async fn agents_work_and_review_over_mcp() {
             "task_complete",
             "task_create",
             "task_get",
+            "task_note",
             "task_protect",
             "task_reject",
             "task_release",
@@ -174,6 +175,17 @@ async fn agents_work_and_review_over_mcp() {
         .unwrap();
     bot.call("task_update", json!({ "id": task.id, "body_md": "notes" }))
         .unwrap();
+    bot.call(
+        "task_note",
+        json!({ "id": &task.id[..8], "text": "Fold 3/10 done", "refs": ["fold-3.json"] }),
+    )
+    .unwrap();
+    let noted = bot
+        .call("task_get", json!({ "id": &task.id[..8] }))
+        .unwrap();
+    assert_eq!(noted["note"]["text"], "Fold 3/10 done");
+    assert_eq!(noted["note"]["by_name"], "bot");
+    assert_eq!(noted["status"], "work");
 
     // U4 — the gate holds for a non-holder.
     for (tool, args) in [
@@ -256,6 +268,7 @@ async fn agents_work_and_review_over_mcp() {
             "task.claimed",
             "task.renewed",
             "task.updated",
+            "task.note",
             "task.submitted",
             "task.changes_requested",
             "task.claimed",

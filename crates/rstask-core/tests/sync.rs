@@ -602,3 +602,47 @@ async fn s08_merge_reports_lost_claims() {
         .unwrap();
     assert!(again.lost_claims.is_empty(), "{again:?}");
 }
+
+#[tokio::test]
+async fn notes_and_review_relays_converge() {
+    let a = store().await;
+    let alice = a.create_actor(ActorKind::Human, "alice").await.unwrap();
+    let worker = a.create_actor(ActorKind::Agent, "worker").await.unwrap();
+    let relay_actor = a.create_actor(ActorKind::Agent, "relay").await.unwrap();
+    let task = a.create_task("audited", "", &alice.id).await.unwrap();
+    a.claim_task(&task.id, &worker.id, Duration::from_secs(900))
+        .await
+        .unwrap();
+    a.add_note(
+        &task.id,
+        &worker.id,
+        "audit found 2 medium issues",
+        &["audit.md".into()],
+    )
+    .await
+    .unwrap();
+    a.submit_for_review(&task.id, &worker.id, &Submission::default())
+        .await
+        .unwrap();
+    let relay = rstasks_core::ReviewRelay {
+        by: relay_actor.id,
+        reference: "chat:message-42".into(),
+    };
+    a.approve_with_relay(&task.id, &alice.id, None, Some(relay.clone()))
+        .await
+        .unwrap();
+
+    let b = store().await;
+    exchange(&a, &b).await;
+    let detail = b.task_detail(&task.id).await.unwrap();
+    assert_eq!(detail.task.status, TaskStatus::Done);
+    assert_eq!(
+        detail.note.as_ref().unwrap().text,
+        "audit found 2 medium issues"
+    );
+    assert_eq!(detail.note.as_ref().unwrap().refs, vec!["audit.md"]);
+    assert_eq!(detail.approval.unwrap().relay, Some(relay));
+    let board = b.board_details(None).await.unwrap();
+    let done = board.iter().find(|column| column.status == "done").unwrap();
+    assert_eq!(done.tasks[0].note.as_ref().unwrap().by_name, "worker");
+}

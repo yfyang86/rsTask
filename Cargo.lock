@@ -3287,9 +3287,10 @@ dependencies = [
 
 [[package]]
 name = "rstasks"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "clap",
  "hex",
  "rstasks-core",
@@ -3300,7 +3301,7 @@ dependencies = [
 
 [[package]]
 name = "rstasks-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -3321,7 +3322,7 @@ dependencies = [
 
 [[package]]
 name = "rstasks-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3334,7 +3335,7 @@ dependencies = [
 
 [[package]]
 name = "rstasks-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3347,7 +3348,7 @@ dependencies = [
 
 [[package]]
 name = "rstasks-tui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "crossterm",

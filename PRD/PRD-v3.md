@@ -20,7 +20,7 @@ Confirmed by probing the CLI on two replicas unless marked *(read)*.
 | A1 | Replicas diverge after reject → re-claim (origin `work`, importer `review`): the fold kept a sticky `submitted` flag. Concurrent approve vs reject also diverged — the status guards depended on arrival order. | fixed, sprint 03 |
 | A2 | Self-approval not blocked (walkthrough F2): `approve()` checked neither actor kind nor the submitter. | fixed, sprint 03 |
 | A3 | A human could not force-release another actor's claim: `release_claim` only looked up the caller's own claim. | fixed, sprint 03 |
-| A4 | Claims cannot be kept alive: `renew_claim` has no CLI command and writes no event; `actor heartbeat` updates a column nothing reads. *(read)* | fixed, sprint 04 (the heartbeat column stays unused) |
+| A4 | Claims cannot be kept alive: `renew_claim` has no CLI command and writes no event; `actor heartbeat` updates a column nothing reads. *(read)* | fixed, sprint 04; heartbeat now renews every live claim (field review) |
 | A5 | Merge checks signatures, not authority: any known actor's event is applied (release another's claim by naming its id, approve anything). *(read)* | fixed, sprint 07 |
 | A6 | Identity is honour-system: `--actor` is a bare id, secret keys are plaintext in the shared DB, any process can run `actor new --kind human`. *(read)* | fixed, sprint 07 (see Trust boundary) |
 | A7 | Smaller: `update_task` has no claim/existence check and no CLI command; the active-claim index is not `UNIQUE`; claim expiry is judged by the wall clock at merge time; concurrent `task.updated` is last-arrival-wins. *(read)* | `update_task` checks: sprint 05; expiry: sprint 04; rest backlog |
@@ -90,6 +90,27 @@ token decides who may connect and the rules above decide what a received event m
 | 06 | Dependencies and roles: M4, M5 | done |
 | 07 | Keys and authority: R1–R5, A5, A6 | done |
 | 08 | Replicas in practice: M6–M8, CI | done (follows the LAN run in `walkthrough/uat-lan`, findings L3 and F3) |
+
+## Field review: long RSI runs (2026-11-26)
+
+The trace in `comments-RSI-task.md` exposed a different failure mode from the
+original gate audits: a valid claim could look idle during a multi-hour run,
+and valid human-in-the-loop decisions could look like direct human operation.
+
+| Feedback | Requirement | Status |
+|----------|-------------|--------|
+| F1 | Expired claims are a separate board projection with holder and expiry, while the underlying task stays queued and claimable. `actor heartbeat` renews all of an actor's live claims; `[claims] default_ttl_secs` / `RSTASK_CLAIM_TTL_SECS` sets the interface default. Expiry errors name the expiry and remedy. | implemented |
+| F2 | `task.note` is a signed, append-only progress event with text and refs; it does not change status or `updated_at`. Task detail and every detailed board expose the latest note and its age. | implemented |
+| F3 | Human approvals/rejections may carry an explicit agent relay and message reference, validated locally and on merge. Human keys must remain outside agent key directories. A relay is a declaration by the human signer, not an agent countersignature; passphrases/2FA remain deferred. | implemented / hardening deferred |
+| F4 | Claim conflicts include holder name, kind and id, plus the remedy; expired-claim errors do the same. | implemented |
+| F5 | Commands accept unambiguous 8-hex task-id prefixes; `task new --format id|json` defaults to `id`; verdicts default to one-line output with a JSON option. | implemented; aliases deferred |
+| F6 | Signed budget/spend fields and parent rollups. | deferred |
+| F7 | Sprint templates and automatic sequential blockers. | deferred; explicit parents/blockers remain available |
+| F8 | Detailed boards include holder, expiry, note and last-event age, with a CLI `--since` activity filter. | implemented |
+
+Notes and relay metadata ride the existing DAG, so replicas converge without a
+schema migration. The board-only `expired` section is deliberately not a fifth
+workflow state: expiry must not make a task ineligible for `claim_next`.
 
 ## Deferred (unchanged from v2)
 

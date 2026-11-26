@@ -176,29 +176,81 @@ pub struct Submitted {
     pub submission: Submission,
 }
 
+/// A human review decision relayed by an agent, with its chat/message reference.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewRelay {
+    pub by: String,
+    pub reference: String,
+}
+
+/// The latest `task.approved` on a task.
+#[derive(Debug, Clone, Serialize)]
+pub struct Approved {
+    pub by: String,
+    pub at: DateTime<Utc>,
+    pub submission: String,
+    pub relay: Option<ReviewRelay>,
+}
+
 /// The latest `task.changes_requested` on a task.
 #[derive(Debug, Clone, Serialize)]
 pub struct Rejected {
     pub by: String,
     pub at: DateTime<Utc>,
     pub reason: String,
+    pub relay: Option<ReviewRelay>,
 }
 
-/// A task with what an actor needs to pick it up or review it: who holds it
-/// the latest handoff in each direction (PRD-v3 M3) and what it waits for.
+/// An append-only progress note; it never changes workflow status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProgressNote {
+    pub id: String,
+    pub by: String,
+    pub by_name: String,
+    pub at: DateTime<Utc>,
+    pub text: String,
+    pub refs: Vec<String>,
+}
+
+/// A task with what an actor needs to pick it up or review it: who holds it,
+/// the latest handoff in each direction and what it waits for.
 #[derive(Debug, Clone, Serialize)]
 pub struct TaskDetail {
     #[serde(flatten)]
     pub task: Task,
     pub claim: Option<Claim>,
+    pub claim_holder: Option<Actor>,
     pub submission: Option<Submitted>,
     pub rejection: Option<Rejected>,
+    pub approval: Option<Approved>,
+    pub note: Option<ProgressNote>,
+    pub last_event_at: DateTime<Utc>,
     /// Tasks this one was declared to wait for (PRD-v3 M4).
     pub blocked_by: Vec<String>,
     /// Its subtasks.
     pub children: Vec<String>,
     /// Blockers and subtasks not yet `done`: empty means claimable.
     pub waiting_on: Vec<String>,
+}
+
+/// A board row, including activity that is not part of workflow status.
+#[derive(Debug, Clone, Serialize)]
+pub struct BoardTask {
+    #[serde(flatten)]
+    pub task: Task,
+    pub claim: Option<Claim>,
+    pub claim_holder: Option<Actor>,
+    pub expired_claim: Option<Claim>,
+    pub expired_holder: Option<Actor>,
+    pub note: Option<ProgressNote>,
+    pub last_event_at: DateTime<Utc>,
+}
+
+/// `expired` is a board-only section: its tasks remain queued and claimable.
+#[derive(Debug, Clone, Serialize)]
+pub struct BoardColumn {
+    pub status: String,
+    pub tasks: Vec<BoardTask>,
 }
 
 /// A request to join a workspace, made where the new actor's secret key will

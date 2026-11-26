@@ -58,3 +58,6 @@ Thumbs.db
 
 # RsTask workspace: database and secret keys
 .rstask/
+
+# Private field-review assets
+/PRD/comments-RSI-task.md

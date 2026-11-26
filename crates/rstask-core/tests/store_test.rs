@@ -373,12 +373,12 @@ async fn stale_claim_is_swept_on_read_and_cannot_act() {
         .renew_claim(&task.id, &bot.id, Duration::from_secs(60))
         .await
         .unwrap_err();
-    assert!(matches!(err, Error::ClaimExpired(_)), "got {err:?}");
+    assert!(matches!(err, Error::ClaimExpired { .. }), "got {err:?}");
     let err = store
         .submit_for_review(&task.id, &bot.id, &Submission::default())
         .await
         .unwrap_err();
-    assert!(matches!(err, Error::ClaimExpired(_)), "got {err:?}");
+    assert!(matches!(err, Error::ClaimExpired { .. }), "got {err:?}");
     let events = store.list_events(&task.id).await.unwrap();
     assert_eq!(events.len(), 2, "only created + claimed are logged");
 }
@@ -829,4 +829,260 @@ async fn roles_gate_planning_working_and_reviewing() {
 
     // No roles given: every role (alice and the README quick start).
     assert_eq!(store.get_actor(&alice).await.unwrap().roles.0.len(), 3);
+}
+
+#[tokio::test]
+async fn expired_claim_is_visible_with_holder_and_remedy() {
+    let (store, alice) = setup().await;
+    let bot = store
+        .create_actor(ActorKind::Agent, "gpu-worker")
+        .await
+        .unwrap();
+    let task = store
+        .create_task("long training", "", &alice)
+        .await
+        .unwrap();
+    let claim = store
+        .claim_task(&task.id, &bot.id, Duration::ZERO)
+        .await
+        .unwrap();
+
+    let board = store.board_details(None).await.unwrap();
+    let queue = board.iter().find(|c| c.status == "queue").unwrap();
+    let expired = board.iter().find(|c| c.status == "expired").unwrap();
+    assert!(queue.tasks.is_empty());
+    assert_eq!(expired.tasks.len(), 1);
+    let row = &expired.tasks[0];
+    assert_eq!(row.expired_claim.as_ref().unwrap().id, claim.id);
+    assert_eq!(row.expired_holder.as_ref().unwrap().name, "gpu-worker");
+    assert_eq!(
+        row.expired_claim.as_ref().unwrap().expires_at,
+        claim.expires_at
+    );
+    assert_eq!(
+        store.get_task(&task.id).await.unwrap().status,
+        TaskStatus::Queue
+    );
+
+    let err = store
+        .submit_for_review(&task.id, &bot.id, &Submission::default())
+        .await
+        .unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains("gpu-worker"), "{message}");
+    assert!(message.contains("re-claim"), "{message}");
+    assert!(message.contains("retry"), "{message}");
+}
+
+#[tokio::test]
+async fn progress_notes_are_signed_and_do_not_change_status() {
+    let (store, alice) = setup().await;
+    let bot = store
+        .create_actor(ActorKind::Agent, "gpu-worker")
+        .await
+        .unwrap();
+    let task = store
+        .create_task("long training", "", &alice)
+        .await
+        .unwrap();
+    store
+        .claim_task(&task.id, &bot.id, Duration::from_secs(3600))
+        .await
+        .unwrap();
+    let before = store.get_task(&task.id).await.unwrap();
+    let refs = vec!["runs/fold-3.json".to_string()];
+    let note = store
+        .add_note(&task.id[..8], &bot.id, "Fold 3/10 done", &refs)
+        .await
+        .unwrap();
+    assert_eq!(note.by_name, "gpu-worker");
+
+    let detail = store.task_detail(&task.id[..8]).await.unwrap();
+    assert_eq!(detail.task.status, TaskStatus::Work);
+    assert_eq!(detail.task.updated_at, before.updated_at);
+    assert_eq!(detail.note.as_ref().unwrap().text, "Fold 3/10 done");
+    assert_eq!(detail.note.as_ref().unwrap().refs, refs);
+    assert!(detail.last_event_at >= before.updated_at);
+    let events = store.list_events(&task.id).await.unwrap();
+    let event = events.iter().last().unwrap();
+    assert_eq!(event.kind, "task.note");
+    assert!(event.event_id.is_some());
+    assert!(event.payload.contains("Fold 3/10"));
+
+    let board = store.board_details(None).await.unwrap();
+    let work = board.iter().find(|c| c.status == "work").unwrap();
+    assert_eq!(work.tasks[0].note.as_ref().unwrap().text, "Fold 3/10 done");
+    let recent = store
+        .board_details(Some(chrono::Utc::now() - chrono::Duration::hours(1)))
+        .await
+        .unwrap();
+    assert!(recent.iter().any(|c| !c.tasks.is_empty()));
+    let future = store
+        .board_details(Some(chrono::Utc::now() + chrono::Duration::hours(1)))
+        .await
+        .unwrap();
+    assert!(future.iter().all(|c| c.tasks.is_empty()));
+
+    let err = store
+        .add_note(&task.id, &bot.id, "  ", &[])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidRequest(_)), "got {err:?}");
+}
+
+#[tokio::test]
+async fn heartbeat_renews_every_live_claim() {
+    let (store, alice) = setup().await;
+    let bot = store
+        .create_actor(ActorKind::Agent, "gpu-worker")
+        .await
+        .unwrap();
+    let first = store.create_task("first", "", &alice).await.unwrap();
+    let second = store.create_task("second", "", &alice).await.unwrap();
+    let a = store
+        .claim_task(&first.id, &bot.id, Duration::from_secs(60))
+        .await
+        .unwrap();
+    let b = store
+        .claim_task(&second.id, &bot.id, Duration::from_secs(60))
+        .await
+        .unwrap();
+
+    let renewed = store
+        .heartbeat_claims(&bot.id, Duration::from_secs(7200))
+        .await
+        .unwrap();
+    assert_eq!(renewed.len(), 2);
+    assert!(renewed[0].expires_at > a.expires_at);
+    assert!(renewed[1].expires_at > b.expires_at);
+    assert!(store
+        .get_actor(&bot.id)
+        .await
+        .unwrap()
+        .last_heartbeat_at
+        .is_some());
+    for task in [first, second] {
+        assert_eq!(
+            store
+                .list_events(&task.id)
+                .await
+                .unwrap()
+                .iter()
+                .filter(|event| event.kind == "task.renewed")
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn relayed_review_decisions_are_visible() {
+    let (store, alice) = setup().await;
+    let worker = store
+        .create_actor(ActorKind::Agent, "worker")
+        .await
+        .unwrap();
+    let relay = store
+        .create_actor(ActorKind::Agent, "chat-relay")
+        .await
+        .unwrap();
+    let task = store
+        .create_task("protected result", "", &alice)
+        .await
+        .unwrap();
+    store
+        .claim_task(&task.id, &worker.id, Duration::from_secs(60))
+        .await
+        .unwrap();
+    store
+        .submit_for_review(&task.id, &worker.id, &Submission::default())
+        .await
+        .unwrap();
+    let relay = rstasks_core::ReviewRelay {
+        by: relay.id.clone(),
+        reference: "chat: sprint-exit-approved".into(),
+    };
+    store
+        .approve_with_relay(&task.id, &alice, None, Some(relay.clone()))
+        .await
+        .unwrap();
+    let detail = store.task_detail(&task.id).await.unwrap();
+    assert_eq!(detail.approval.unwrap().relay, Some(relay.clone()));
+
+    let rework = store.create_task("needs work", "", &alice).await.unwrap();
+    store
+        .claim_task(&rework.id, &worker.id, Duration::from_secs(60))
+        .await
+        .unwrap();
+    store
+        .submit_for_review(&rework.id, &worker.id, &Submission::default())
+        .await
+        .unwrap();
+    store
+        .request_changes_with_relay(&rework.id, &alice, "repeat the audit", Some(relay.clone()))
+        .await
+        .unwrap();
+    let detail = store.task_detail(&rework.id).await.unwrap();
+    assert_eq!(detail.rejection.unwrap().relay, Some(relay.clone()));
+
+    let err = store
+        .approve_with_relay(&rework.id, &worker.id, None, Some(relay))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidRelay(_)), "got {err:?}");
+}
+
+#[tokio::test]
+async fn claim_errors_name_the_holder() {
+    let (store, alice) = setup().await;
+    let worker = store
+        .create_actor(ActorKind::Agent, "claude-reviewer-worker")
+        .await
+        .unwrap();
+    let reviewer = store
+        .create_actor(ActorKind::Agent, "reviewer")
+        .await
+        .unwrap();
+    let task = store.create_task("t", "", &alice).await.unwrap();
+    store
+        .claim_task(&task.id, &worker.id, Duration::from_secs(60))
+        .await
+        .unwrap();
+    let err = store
+        .submit_for_review(&task.id, &reviewer.id, &Submission::default())
+        .await
+        .unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains("claude-reviewer-worker"), "{message}");
+    assert!(message.contains("agent"), "{message}");
+    assert!(message.contains(&worker.id), "{message}");
+    assert!(message.contains("retry with that actor"), "{message}");
+}
+
+#[tokio::test]
+async fn task_id_prefixes_are_short_and_unambiguous() {
+    let (store, alice) = setup().await;
+    let now = chrono::Utc::now();
+    for suffix in ["aaaa", "bbbb"] {
+        sqlx::query(
+            "INSERT INTO tasks (id, title, body_md, status, created_by, created_at, updated_at)
+             VALUES (?, ?, '', 'queue', ?, ?, ?)",
+        )
+        .bind(format!("aaaaaaaa-{suffix}"))
+        .bind(suffix)
+        .bind(&alice)
+        .bind(now)
+        .bind(now)
+        .execute(store.pool())
+        .await
+        .unwrap();
+    }
+    let err = store.resolve_task_id("aaaaaaaa").await.unwrap_err();
+    assert!(matches!(err, Error::AmbiguousTaskId(_)), "got {err:?}");
+    assert_eq!(
+        store.resolve_task_id("aaaaaaaa-aaaa").await.unwrap(),
+        "aaaaaaaa-aaaa"
+    );
+    let err = store.resolve_task_id("abc").await.unwrap_err();
+    assert!(matches!(err, Error::TaskIdTooShort(_)), "got {err:?}");
 }

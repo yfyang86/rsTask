@@ -2,7 +2,7 @@
 //!
 //! Invariants enforced here, regardless of caller:
 //! - A task has at most one active claim (atomic, transactional).
-//! - Stale claims (no heartbeat past TTL) are swept lazily on each claim.
+//! - Stale claims are swept on reads and writes, with expiry visible on the board.
 //! - Status moves only along the workflow gate: queue → work → review → done.
 //! - Every mutation appends to the immutable event log in the same transaction.
 
@@ -22,8 +22,9 @@ use crate::error::{Error, Result};
 use crate::event::{EventId, Signable, StoredEvent};
 use crate::keys::Keyring;
 use crate::models::{
-    Actor, ActorKind, ActorRequest, Claim, Event, Peer, Rejected, ReleaseReason, Role, Roles,
-    Submission, Submitted, Task, TaskDetail, TaskStatus,
+    Actor, ActorKind, ActorRequest, Approved, BoardColumn, BoardTask, Claim, Event, Peer,
+    ProgressNote, Rejected, ReleaseReason, ReviewRelay, Role, Roles, Submission, Submitted, Task,
+    TaskDetail, TaskStatus,
 };
 use crate::sync::{Bucket, LostClaim, Merge, SyncBundle, BUCKET};
 
@@ -422,6 +423,33 @@ impl Store {
             .await
     }
 
+    /// Resolve a full task id or an unambiguous prefix of at least 8 hex characters.
+    pub async fn resolve_task_id(&self, id: &str) -> Result<String> {
+        let exact: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?)")
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await?;
+        if exact {
+            return Ok(id.to_string());
+        }
+        if !id.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+            return Err(Error::TaskNotFound(id.to_string()));
+        }
+        if id.len() < 8 {
+            return Err(Error::TaskIdTooShort(id.to_string()));
+        }
+        let matches: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM tasks WHERE id LIKE ? ORDER BY id LIMIT 2")
+                .bind(format!("{id}%"))
+                .fetch_all(&self.pool)
+                .await?;
+        match matches.len() {
+            0 => Err(Error::TaskNotFound(id.to_string())),
+            1 => Ok(matches.into_iter().next().expect("one match")),
+            _ => Err(Error::AmbiguousTaskId(id.to_string())),
+        }
+    }
+
     /// Create a subtask: the parent is not claimable until its subtasks are
     /// done (PRD-v3 M4).
     pub async fn create_subtask(
@@ -431,7 +459,8 @@ impl Store {
         body_md: &str,
         created_by: &str,
     ) -> Result<Task> {
-        self.create_task_under(Some(parent_id), title, body_md, created_by)
+        let parent_id = self.resolve_task_id(parent_id).await?;
+        self.create_task_under(Some(&parent_id), title, body_md, created_by)
             .await
     }
 
@@ -493,13 +522,15 @@ impl Store {
         blocked_by: &str,
         actor_id: &str,
     ) -> Result<()> {
+        let task_id = self.resolve_task_id(task_id).await?;
+        let blocked_by = self.resolve_task_id(blocked_by).await?;
         self.require_role(actor_id, Role::Planner, "edit dependencies")
             .await?;
         let signing_key = self.signing_key(actor_id).await?;
         let at = Utc::now();
         let mut tx = self.begin_write().await?;
-        require_task_tx(&mut tx, task_id).await?;
-        require_task_tx(&mut tx, blocked_by).await?;
+        require_task_tx(&mut tx, &task_id).await?;
+        require_task_tx(&mut tx, &blocked_by).await?;
         // Would `blocked_by` end up waiting — through blockers or subtasks —
         // on `task_id` itself?
         let cycle: bool = sqlx::query_scalar(
@@ -509,8 +540,8 @@ impl Store {
                  UNION SELECT c.id FROM tasks c JOIN waits ON c.parent_id = waits.id)
              SELECT EXISTS(SELECT 1 FROM waits WHERE id = ?2)",
         )
-        .bind(blocked_by)
-        .bind(task_id)
+        .bind(&blocked_by)
+        .bind(&task_id)
         .fetch_one(&mut *tx)
         .await?;
         if cycle {
@@ -520,15 +551,15 @@ impl Store {
             });
         }
         sqlx::query("INSERT OR IGNORE INTO task_deps (task_id, blocked_by) VALUES (?, ?)")
-            .bind(task_id)
-            .bind(blocked_by)
+            .bind(&task_id)
+            .bind(&blocked_by)
             .execute(&mut *tx)
             .await?;
         self.append_event_tx(
             &mut tx,
             &signing_key,
             actor_id,
-            task_id,
+            &task_id,
             "task.blocked",
             json!({ "by": blocked_by }),
             at,
@@ -545,22 +576,24 @@ impl Store {
         blocked_by: &str,
         actor_id: &str,
     ) -> Result<()> {
+        let task_id = self.resolve_task_id(task_id).await?;
+        let blocked_by = self.resolve_task_id(blocked_by).await?;
         self.require_role(actor_id, Role::Planner, "edit dependencies")
             .await?;
         let signing_key = self.signing_key(actor_id).await?;
         let at = Utc::now();
         let mut tx = self.begin_write().await?;
-        require_task_tx(&mut tx, task_id).await?;
+        require_task_tx(&mut tx, &task_id).await?;
         sqlx::query("DELETE FROM task_deps WHERE task_id = ? AND blocked_by = ?")
-            .bind(task_id)
-            .bind(blocked_by)
+            .bind(&task_id)
+            .bind(&blocked_by)
             .execute(&mut *tx)
             .await?;
         self.append_event_tx(
             &mut tx,
             &signing_key,
             actor_id,
-            task_id,
+            &task_id,
             "task.unblocked",
             json!({ "by": blocked_by }),
             at,
@@ -581,24 +614,27 @@ impl Store {
 
     pub async fn get_task(&self, id: &str) -> Result<Task> {
         self.sweep_expired().await?;
+        let id = self.resolve_task_id(id).await?;
         sqlx::query_as::<_, Task>("SELECT * FROM tasks WHERE id = ?")
-            .bind(id)
+            .bind(&id)
             .fetch_optional(&self.pool)
             .await?
             .ok_or_else(|| Error::TaskNotFound(id.to_string()))
     }
 
-    /// The task plus its live claim and the latest handoff each way.
+    /// The task plus its live claim, latest progress and review audit trail.
     pub async fn task_detail(&self, id: &str) -> Result<TaskDetail> {
         let task = self.get_task(id).await?;
+        let id = task.id.clone();
         let claim = sqlx::query_as::<_, Claim>(
             "SELECT * FROM claims WHERE task_id = ? AND released_at IS NULL",
         )
-        .bind(id)
+        .bind(&id)
         .fetch_optional(&self.pool)
         .await?;
+        let claim_holder = self.actor_for_claim(&claim).await?;
         let submission = self
-            .latest_event(id, "task.submitted")
+            .latest_event(&id, "task.submitted")
             .await?
             .map(|(id, by, at, p)| Submitted {
                 id,
@@ -607,35 +643,84 @@ impl Store {
                 submission: serde_json::from_value(p).unwrap_or_default(),
             });
         let rejection =
-            self.latest_event(id, "task.changes_requested")
+            self.latest_event(&id, "task.changes_requested")
                 .await?
                 .map(|(_, by, at, p)| Rejected {
                     by,
                     at,
                     reason: p["reason"].as_str().unwrap_or("").to_string(),
+                    relay: serde_json::from_value(p["relay"].clone()).ok(),
                 });
+        let approval = self
+            .latest_event(&id, "task.approved")
+            .await?
+            .map(|(_, by, at, p)| Approved {
+                by,
+                at,
+                submission: p["submission"].as_str().unwrap_or("").to_string(),
+                relay: serde_json::from_value(p["relay"].clone()).ok(),
+            });
+        let note = self.progress_note(&id).await?;
+        let last_event_at = self.last_event_at(&id, task.updated_at).await?;
         let blocked_by: Vec<String> = sqlx::query_scalar(
             "SELECT blocked_by FROM task_deps WHERE task_id = ? ORDER BY blocked_by",
         )
-        .bind(id)
+        .bind(&id)
         .fetch_all(&self.pool)
         .await?;
         let children: Vec<String> =
             sqlx::query_scalar("SELECT id FROM tasks WHERE parent_id = ? ORDER BY created_at, id")
-                .bind(id)
+                .bind(&id)
                 .fetch_all(&self.pool)
                 .await?;
         let mut conn = self.pool.acquire().await?;
-        let waiting_on = waiting_on(&mut conn, id).await?;
+        let waiting_on = waiting_on(&mut conn, &id).await?;
         Ok(TaskDetail {
             task,
             claim,
+            claim_holder,
             submission,
             rejection,
+            approval,
+            note,
+            last_event_at,
             blocked_by,
             children,
             waiting_on,
         })
+    }
+
+    async fn actor_for_claim(&self, claim: &Option<Claim>) -> Result<Option<Actor>> {
+        match claim {
+            Some(claim) => self.get_actor(&claim.actor_id).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    async fn progress_note(&self, task_id: &str) -> Result<Option<ProgressNote>> {
+        let Some((id, by, at, payload)) = self.latest_event(task_id, "task.note").await? else {
+            return Ok(None);
+        };
+        let actor = self.get_actor(&by).await?;
+        Ok(Some(ProgressNote {
+            id,
+            by,
+            by_name: actor.name,
+            at,
+            text: payload["text"].as_str().unwrap_or("").to_string(),
+            refs: serde_json::from_value(payload["refs"].clone()).unwrap_or_default(),
+        }))
+    }
+
+    async fn last_event_at(&self, task_id: &str, fallback: DateTime<Utc>) -> Result<DateTime<Utc>> {
+        let at = sqlx::query_scalar::<_, DateTime<Utc>>(
+            "SELECT at FROM events WHERE task_id = ? AND event_id IS NOT NULL
+             ORDER BY lamport DESC, event_id DESC LIMIT 1",
+        )
+        .bind(task_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(at.unwrap_or(fallback))
     }
 
     /// Actor, time and payload of the task's latest event of `kind`.
@@ -689,6 +774,7 @@ impl Store {
         priority: Option<i64>,
         actor_id: &str,
     ) -> Result<Task> {
+        let id = self.resolve_task_id(id).await?;
         let signing_key = self.signing_key(actor_id).await?;
         let planner = self
             .require_role(actor_id, Role::Planner, "edit an unclaimed task")
@@ -696,19 +782,16 @@ impl Store {
         let now = Utc::now();
         let mut tx = self.begin_write().await?;
         sweep_expired_tx(&mut tx, now).await?;
-        require_task_tx(&mut tx, id).await?;
+        require_task_tx(&mut tx, &id).await?;
         let holder: Option<String> = sqlx::query_scalar(
             "SELECT actor_id FROM claims WHERE task_id = ? AND released_at IS NULL",
         )
-        .bind(id)
+        .bind(&id)
         .fetch_optional(&mut *tx)
         .await?;
         match holder {
             Some(holder) if holder != actor_id => {
-                return Err(Error::ClaimConflict {
-                    task: id.to_string(),
-                    actor: holder,
-                });
+                return Err(claim_conflict_tx(&mut tx, &id, &holder).await?);
             }
             Some(_) => {}
             None => planner?,
@@ -725,7 +808,7 @@ impl Store {
         .bind(body_md)
         .bind(priority)
         .bind(now)
-        .bind(id)
+        .bind(&id)
         .execute(&mut *tx)
         .await?;
 
@@ -744,7 +827,7 @@ impl Store {
             &mut tx,
             &signing_key,
             actor_id,
-            id,
+            &id,
             "task.updated",
             payload.into(),
             now,
@@ -752,7 +835,7 @@ impl Store {
         .await?;
 
         tx.commit().await?;
-        self.get_task(id).await
+        self.get_task(&id).await
     }
 
     // ---------------------------------------------------------------- claims
@@ -763,13 +846,14 @@ impl Store {
     /// Returns `Error::ClaimConflict` if the task is already claimed, and
     /// `Error::InvalidTransition` if the task is not in `queue`.
     pub async fn claim_task(&self, task_id: &str, actor_id: &str, ttl: Duration) -> Result<Claim> {
+        let task_id = self.resolve_task_id(task_id).await?;
         self.require_role(actor_id, Role::Worker, "claim tasks")
             .await?;
         let signing_key = self.signing_key(actor_id).await?;
         let now = Utc::now();
         let mut tx = self.begin_claim_tx(now).await?;
         let claim = self
-            .claim_tx(&mut tx, &signing_key, task_id, actor_id, ttl, now)
+            .claim_tx(&mut tx, &signing_key, &task_id, actor_id, ttl, now)
             .await?;
         tx.commit().await?;
         Ok(claim)
@@ -854,10 +938,7 @@ impl Store {
                 .fetch_optional(&mut **tx)
                 .await?;
                 if let Some((holder,)) = holder {
-                    return Err(Error::ClaimConflict {
-                        task: task_id.to_string(),
-                        actor: holder,
-                    });
+                    return Err(claim_conflict_tx(tx, task_id, &holder).await?);
                 }
             }
             return Err(Error::InvalidTransition {
@@ -922,6 +1003,7 @@ impl Store {
     /// is the human force-release path: a human actor releases whoever holds
     /// the task (PRD-v3 G3).
     pub async fn release_claim(&self, task_id: &str, actor_id: &str, forced: bool) -> Result<()> {
+        let task_id = self.resolve_task_id(task_id).await?;
         if forced && self.get_actor(actor_id).await?.kind != ActorKind::Human {
             return Err(Error::NotPermitted {
                 actor: actor_id.to_string(),
@@ -935,7 +1017,7 @@ impl Store {
 
         let held: Option<String> = if forced {
             sqlx::query_scalar("SELECT id FROM claims WHERE task_id = ? AND released_at IS NULL")
-                .bind(task_id)
+                .bind(&task_id)
                 .fetch_optional(&mut *tx)
                 .await?
         } else {
@@ -950,7 +1032,7 @@ impl Store {
         // or the error that says who holds the task instead.
         let claim_id = match held {
             Some(id) => id,
-            None => require_claim_tx(&mut tx, task_id, actor_id, kind, TaskStatus::Queue).await?,
+            None => require_claim_tx(&mut tx, &task_id, actor_id, kind, TaskStatus::Queue).await?,
         };
         sqlx::query("UPDATE claims SET released_at = ?, release_reason = ? WHERE id = ?")
             .bind(at)
@@ -966,7 +1048,7 @@ impl Store {
              WHERE id = ? AND status = 'work'",
         )
         .bind(at)
-        .bind(task_id)
+        .bind(&task_id)
         .execute(&mut *tx)
         .await?;
 
@@ -974,7 +1056,7 @@ impl Store {
             &mut tx,
             &signing_key,
             actor_id,
-            task_id,
+            &task_id,
             kind,
             json!({ "claim_id": claim_id }),
             at,
@@ -988,13 +1070,20 @@ impl Store {
     /// Renew the holder's claim: a signed `task.renewed` event moves the
     /// expiry on every replica (PRD-v3 M1). An expired claim cannot be renewed.
     pub async fn renew_claim(&self, task_id: &str, actor_id: &str, ttl: Duration) -> Result<Claim> {
+        let task_id = self.resolve_task_id(task_id).await?;
         let signing_key = self.signing_key(actor_id).await?;
         let at = Utc::now();
         let expires_at = at + chrono::Duration::from_std(ttl).unwrap_or(chrono::Duration::MAX);
         let mut tx = self.begin_write().await?;
         sweep_expired_tx(&mut tx, at).await?;
-        let claim_id =
-            require_claim_tx(&mut tx, task_id, actor_id, "task.renewed", TaskStatus::Work).await?;
+        let claim_id = require_claim_tx(
+            &mut tx,
+            &task_id,
+            actor_id,
+            "task.renewed",
+            TaskStatus::Work,
+        )
+        .await?;
         sqlx::query("UPDATE claims SET expires_at = ? WHERE id = ?")
             .bind(expires_at)
             .bind(&claim_id)
@@ -1004,7 +1093,7 @@ impl Store {
             &mut tx,
             &signing_key,
             actor_id,
-            task_id,
+            &task_id,
             "task.renewed",
             json!({ "claim_id": claim_id, "expires_at": expires_at }),
             at,
@@ -1018,6 +1107,23 @@ impl Store {
         Ok(claim)
     }
 
+    /// Renew every live claim held by an actor and stamp its heartbeat.
+    pub async fn heartbeat_claims(&self, actor_id: &str, ttl: Duration) -> Result<Vec<Claim>> {
+        self.sweep_expired().await?;
+        let task_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT task_id FROM claims WHERE actor_id = ? AND released_at IS NULL ORDER BY task_id",
+        )
+        .bind(actor_id)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut renewed = Vec::with_capacity(task_ids.len());
+        for task_id in task_ids {
+            renewed.push(self.renew_claim(&task_id, actor_id, ttl).await?);
+        }
+        self.heartbeat(actor_id).await?;
+        Ok(renewed)
+    }
+
     // -------------------------------------------------------------- workflow
 
     /// Submit for review: work → review. Only the holder of a live claim
@@ -1029,13 +1135,14 @@ impl Store {
         actor_id: &str,
         submission: &Submission,
     ) -> Result<Task> {
+        let task_id = self.resolve_task_id(task_id).await?;
         let signing_key = self.signing_key(actor_id).await?;
         let at = Utc::now();
         let mut tx = self.begin_write().await?;
         sweep_expired_tx(&mut tx, at).await?;
         let claim_id = require_claim_tx(
             &mut tx,
-            task_id,
+            &task_id,
             actor_id,
             "task.submitted",
             TaskStatus::Review,
@@ -1044,7 +1151,7 @@ impl Store {
         self.transition_tx(
             &mut tx,
             &signing_key,
-            task_id,
+            &task_id,
             actor_id,
             TaskStatus::Work,
             TaskStatus::Review,
@@ -1065,20 +1172,31 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        self.get_task(task_id).await
+        self.get_task(&task_id).await
     }
 
-    /// Approve: review → done. Takes a reviewer; an agent cannot approve its
-    /// own submission (PRD-v3 G2) or a protected task (R5). `submission`, if
-    /// given, is the id the reviewer read: a resubmission since then refuses.
     pub async fn approve(
         &self,
         task_id: &str,
         actor_id: &str,
         submission: Option<&str>,
     ) -> Result<Task> {
+        self.approve_with_relay(task_id, actor_id, submission, None)
+            .await
+    }
+
+    /// Approve with an optional, explicitly attributed human-to-agent review relay.
+    pub async fn approve_with_relay(
+        &self,
+        task_id: &str,
+        actor_id: &str,
+        submission: Option<&str>,
+        relay: Option<ReviewRelay>,
+    ) -> Result<Task> {
+        let task_id = self.resolve_task_id(task_id).await?;
         self.require_role(actor_id, Role::Reviewer, "review tasks")
             .await?;
+        self.validate_review_relay(actor_id, relay.as_ref()).await?;
         let agent = self.get_actor(actor_id).await?.kind == ActorKind::Agent;
         let signing_key = self.signing_key(actor_id).await?;
         let mut tx = self.begin_write().await?;
@@ -1087,7 +1205,7 @@ impl Store {
              WHERE task_id = ? AND kind = 'task.submitted' AND event_id IS NOT NULL
              ORDER BY lamport DESC, event_id DESC LIMIT 1",
         )
-        .bind(task_id)
+        .bind(&task_id)
         .fetch_optional(&mut *tx)
         .await?;
         let (current, submitter) = latest.map(|(id, by)| (hex::encode(id), by)).unzip();
@@ -1108,7 +1226,7 @@ impl Store {
         }
         let protected: Option<bool> =
             sqlx::query_scalar("SELECT protected FROM tasks WHERE id = ?")
-                .bind(task_id)
+                .bind(&task_id)
                 .fetch_optional(&mut *tx)
                 .await?;
         if agent && protected == Some(true) {
@@ -1117,76 +1235,163 @@ impl Store {
                 action: "approve a protected task (humans only)".into(),
             });
         }
-        // The approval names the submission it approves (PRD-v3 R4): on any
-        // replica it counts only while that submission is the one in review.
+        let mut payload = json!({ "submission": current });
+        if let Some(relay) = relay {
+            payload["relay"] = json!(relay);
+        }
         self.transition_tx(
             &mut tx,
             &signing_key,
-            task_id,
+            &task_id,
             actor_id,
             TaskStatus::Review,
             TaskStatus::Done,
             "task.approved",
-            json!({ "submission": current }),
+            payload,
             Utc::now(),
         )
         .await?;
         tx.commit().await?;
-        self.get_task(task_id).await
+        self.get_task(&task_id).await
     }
 
     /// Mark a task protected: from now on only a human's approval counts
     /// (PRD-v3 R5). There is no way back.
     pub async fn protect_task(&self, task_id: &str, actor_id: &str) -> Result<Task> {
+        let task_id = self.resolve_task_id(task_id).await?;
         self.require_role(actor_id, Role::Planner, "protect tasks")
             .await?;
         let signing_key = self.signing_key(actor_id).await?;
         let mut tx = self.begin_write().await?;
-        require_task_tx(&mut tx, task_id).await?;
+        require_task_tx(&mut tx, &task_id).await?;
         sqlx::query("UPDATE tasks SET protected = 1 WHERE id = ?")
-            .bind(task_id)
+            .bind(&task_id)
             .execute(&mut *tx)
             .await?;
         self.append_event_tx(
             &mut tx,
             &signing_key,
             actor_id,
-            task_id,
+            &task_id,
             "task.protected",
             json!({}),
             Utc::now(),
         )
         .await?;
         tx.commit().await?;
-        self.get_task(task_id).await
+        self.get_task(&task_id).await
     }
 
-    /// Send back for rework: review → queue.    /// Send back for rework: review → queue. The reason rides on the event
-    /// for whoever picks the task up next (PRD-v3 M2).
     pub async fn request_changes(
         &self,
         task_id: &str,
         actor_id: &str,
         reason: &str,
     ) -> Result<Task> {
+        self.request_changes_with_relay(task_id, actor_id, reason, None)
+            .await
+    }
+
+    /// Request changes with an optional, explicitly attributed review relay.
+    pub async fn request_changes_with_relay(
+        &self,
+        task_id: &str,
+        actor_id: &str,
+        reason: &str,
+        relay: Option<ReviewRelay>,
+    ) -> Result<Task> {
+        let task_id = self.resolve_task_id(task_id).await?;
         self.require_role(actor_id, Role::Reviewer, "review tasks")
             .await?;
+        self.validate_review_relay(actor_id, relay.as_ref()).await?;
         let signing_key = self.signing_key(actor_id).await?;
         let mut tx = self.begin_write().await?;
+        let mut payload = json!({ "reason": reason });
+        if let Some(relay) = relay {
+            payload["relay"] = json!(relay);
+        }
         self.transition_tx(
             &mut tx,
             &signing_key,
-            task_id,
+            &task_id,
             actor_id,
             TaskStatus::Review,
             TaskStatus::Queue,
             "task.changes_requested",
-            json!({ "reason": reason }),
+            payload,
             Utc::now(),
         )
         .await?;
         tx.commit().await?;
-        self.get_task(task_id).await
+        self.get_task(&task_id).await
+    }
+
+    async fn validate_review_relay(
+        &self,
+        actor_id: &str,
+        relay: Option<&ReviewRelay>,
+    ) -> Result<()> {
+        let Some(relay) = relay else {
+            return Ok(());
+        };
+        if relay.reference.trim().is_empty() {
+            return Err(Error::InvalidRelay(
+                "a chat, message or other reference is required".into(),
+            ));
+        }
+        if self.get_actor(actor_id).await?.kind != ActorKind::Human {
+            return Err(Error::InvalidRelay(
+                "the signing reviewer must be human".into(),
+            ));
+        }
+        let relay_actor = self.get_actor(&relay.by).await?;
+        if relay_actor.kind != ActorKind::Agent || relay.by == actor_id {
+            return Err(Error::InvalidRelay(
+                "--relayed-by must name a different agent actor".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Append a signed progress note without changing status or `updated_at`.
+    pub async fn add_note(
+        &self,
+        task_id: &str,
+        actor_id: &str,
+        text: &str,
+        refs: &[String],
+    ) -> Result<ProgressNote> {
+        if text.trim().is_empty() {
+            return Err(Error::InvalidRequest(
+                "a progress note cannot be empty".into(),
+            ));
+        }
+        let task_id = self.resolve_task_id(task_id).await?;
+        let actor = self.get_actor(actor_id).await?;
+        let signing_key = self.signing_key(actor_id).await?;
+        let at = Utc::now();
+        let mut tx = self.begin_write().await?;
+        require_task_tx(&mut tx, &task_id).await?;
+        let id = self
+            .append_event_tx(
+                &mut tx,
+                &signing_key,
+                actor_id,
+                &task_id,
+                "task.note",
+                json!({ "text": text, "refs": refs }),
+                at,
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(ProgressNote {
+            id: hex::encode(id),
+            by: actor_id.to_string(),
+            by_name: actor.name,
+            at,
+            text: text.to_string(),
+            refs: refs.to_vec(),
+        })
     }
 
     #[allow(clippy::too_many_arguments)] // internal helper; params are one logical transition
@@ -1233,8 +1438,7 @@ impl Store {
 
     // ----------------------------------------------------------------- board
 
-    /// Aggregate board state for the read-only Web/TUI views:
-    /// tasks grouped by workflow status.
+    /// Aggregate board state for compatibility with the original Web/TUI views.
     pub async fn board_state(&self) -> Result<Vec<(TaskStatus, Vec<Task>)>> {
         let all = self.list_tasks(None).await?;
         let mut board: Vec<(TaskStatus, Vec<Task>)> = vec![
@@ -1251,9 +1455,72 @@ impl Store {
         Ok(board)
     }
 
+    /// Detailed board activity. Expired rows are still `queue` internally and
+    /// can be claimed normally, but are surfaced separately with their holder.
+    pub async fn board_details(&self, since: Option<DateTime<Utc>>) -> Result<Vec<BoardColumn>> {
+        let all = self.list_tasks(None).await?;
+        let mut board: Vec<BoardColumn> = ["queue", "work", "review", "done", "expired"]
+            .into_iter()
+            .map(|status| BoardColumn {
+                status: status.to_string(),
+                tasks: Vec::new(),
+            })
+            .collect();
+        for task in all {
+            let id = task.id.clone();
+            let claim = sqlx::query_as::<_, Claim>(
+                "SELECT * FROM claims WHERE task_id = ? AND released_at IS NULL",
+            )
+            .bind(&id)
+            .fetch_optional(&self.pool)
+            .await?;
+            let expired_claim = if claim.is_none() && task.status == TaskStatus::Queue {
+                sqlx::query_as::<_, Claim>(
+                    "SELECT * FROM claims WHERE task_id = ? ORDER BY claimed_at DESC LIMIT 1",
+                )
+                .bind(&id)
+                .fetch_optional(&self.pool)
+                .await?
+                .filter(|claim| claim.release_reason == Some(ReleaseReason::Expired))
+            } else {
+                None
+            };
+            let last_event_at = self.last_event_at(&id, task.updated_at).await?;
+            let activity_at = expired_claim
+                .as_ref()
+                .and_then(|claim| claim.released_at)
+                .map_or(last_event_at, |expired| expired.max(last_event_at));
+            if since.is_some_and(|since| activity_at < since) {
+                continue;
+            }
+            let claim_holder = self.actor_for_claim(&claim).await?;
+            let expired_holder = self.actor_for_claim(&expired_claim).await?;
+            let note = self.progress_note(&id).await?;
+            let status = if expired_claim.is_some() {
+                "expired"
+            } else {
+                task.status.as_str()
+            };
+            let row = BoardTask {
+                task,
+                claim,
+                claim_holder,
+                expired_claim,
+                expired_holder,
+                note,
+                last_event_at,
+            };
+            if let Some(column) = board.iter_mut().find(|column| column.status == status) {
+                column.tasks.push(row);
+            }
+        }
+        Ok(board)
+    }
+
     // ---------------------------------------------------------------- events
 
     pub async fn list_events(&self, task_id: &str) -> Result<Vec<Event>> {
+        let task_id = self.resolve_task_id(task_id).await?;
         sqlx::query_as::<_, Event>(
             "SELECT * FROM events WHERE task_id = ? ORDER BY lamport, event_id",
         )
@@ -1702,6 +1969,28 @@ async fn refold_deps_tx(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, task_id: &
     Ok(())
 }
 
+async fn claim_conflict_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    task_id: &str,
+    actor_id: &str,
+) -> Result<Error> {
+    let (name, kind): (String, ActorKind) =
+        sqlx::query_as("SELECT name, kind FROM actors WHERE id = ?")
+            .bind(actor_id)
+            .fetch_one(&mut **tx)
+            .await?;
+    let kind = match kind {
+        ActorKind::Human => "human",
+        ActorKind::Agent => "agent",
+    };
+    Ok(Error::ClaimConflict {
+        task: task_id.to_string(),
+        actor: actor_id.to_string(),
+        actor_name: name,
+        actor_kind: kind.to_string(),
+    })
+}
+
 /// The actor's live claim on the task, or why it has none. Call after
 /// `sweep_expired_tx`. `via`/`to` describe the attempted move for the error.
 async fn require_claim_tx(
@@ -1711,18 +2000,24 @@ async fn require_claim_tx(
     via: &str,
     to: TaskStatus,
 ) -> Result<String> {
-    let own: Option<(String, Option<ReleaseReason>)> = sqlx::query_as(
-        "SELECT id, release_reason FROM claims
-         WHERE task_id = ? AND actor_id = ? ORDER BY claimed_at DESC LIMIT 1",
+    let own: Option<(String, Option<ReleaseReason>, DateTime<Utc>, String)> = sqlx::query_as(
+        "SELECT c.id, c.release_reason, c.expires_at, a.name FROM claims c
+         JOIN actors a ON a.id = c.actor_id
+         WHERE c.task_id = ? AND c.actor_id = ? ORDER BY c.claimed_at DESC LIMIT 1",
     )
     .bind(task_id)
     .bind(actor_id)
     .fetch_optional(&mut **tx)
     .await?;
     match own {
-        Some((id, None)) => return Ok(id),
-        Some((_, Some(ReleaseReason::Expired))) => {
-            return Err(Error::ClaimExpired(task_id.to_string()));
+        Some((id, None, _, _)) => return Ok(id),
+        Some((_, Some(ReleaseReason::Expired), expired_at, actor_name)) => {
+            return Err(Error::ClaimExpired {
+                task: task_id.to_string(),
+                actor: actor_id.to_string(),
+                actor_name,
+                expired_at,
+            });
         }
         _ => {}
     }
@@ -1732,10 +2027,7 @@ async fn require_claim_tx(
             .fetch_optional(&mut **tx)
             .await?;
     if let Some(holder) = holder {
-        return Err(Error::ClaimConflict {
-            task: task_id.to_string(),
-            actor: holder,
-        });
+        return Err(claim_conflict_tx(tx, task_id, &holder).await?);
     }
     let status: Option<TaskStatus> = sqlx::query_scalar("SELECT status FROM tasks WHERE id = ?")
         .bind(task_id)
@@ -2017,6 +2309,29 @@ async fn refusal_tx(
         return refuse("actor pubkey mismatch");
     }
     let roles = Roles::from(roles);
+    if matches!(
+        body.kind.as_str(),
+        "task.approved" | "task.changes_requested"
+    ) && !payload["relay"].is_null()
+    {
+        let Ok(relay) = serde_json::from_value::<ReviewRelay>(payload["relay"].clone()) else {
+            return refuse("malformed review relay");
+        };
+        if kind != ActorKind::Human {
+            return refuse("a relayed review must be signed by a human");
+        }
+        if relay.reference.trim().is_empty() {
+            return refuse("a review relay needs a reference");
+        }
+        let relay_kind: Option<ActorKind> =
+            sqlx::query_scalar("SELECT kind FROM actors WHERE id = ?")
+                .bind(&relay.by)
+                .fetch_optional(&mut **tx)
+                .await?;
+        if relay_kind != Some(ActorKind::Agent) || relay.by == body.actor_id {
+            return refuse("a review relay must name a different agent actor");
+        }
+    }
     let needs = |role: Role| {
         if roles.0.contains(&role) {
             Ok(None)

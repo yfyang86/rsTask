@@ -15,6 +15,7 @@ pub struct Config {
     pub server: ServerConfig,
     pub auth: AuthConfig,
     pub storage: StorageConfig,
+    pub claims: ClaimConfig,
     pub p2p: P2pConfig,
 }
 
@@ -44,6 +45,13 @@ pub struct StorageConfig {
     pub db_path: PathBuf,
     pub markdown_root: PathBuf,
     pub attachment_root: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClaimConfig {
+    /// Default claim/renewal lifetime in seconds for CLI and MCP operations.
+    pub default_ttl_secs: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,6 +93,14 @@ impl Default for StorageConfig {
             db_path: PathBuf::from(".rstask/rstask.sqlite"),
             markdown_root: PathBuf::from(".rstask/content"),
             attachment_root: PathBuf::from(".rstask/attachments"),
+        }
+    }
+}
+
+impl Default for ClaimConfig {
+    fn default() -> Self {
+        Self {
+            default_ttl_secs: 900,
         }
     }
 }
@@ -154,6 +170,11 @@ impl Config {
         if let Ok(v) = std::env::var("RSTASK_STORAGE_MARKDOWN_ROOT") {
             self.storage.markdown_root = PathBuf::from(v);
         }
+        if let Ok(v) = std::env::var("RSTASK_CLAIM_TTL_SECS") {
+            if let Ok(ttl) = v.parse() {
+                self.claims.default_ttl_secs = ttl;
+            }
+        }
         if let Ok(v) = std::env::var("RSTASK_P2P_ENABLED") {
             self.p2p.enabled = matches!(v.as_str(), "1" | "true" | "yes");
         }
@@ -176,6 +197,7 @@ mod tests {
         assert_eq!(cfg.auth.mode, "offline");
         assert_eq!(cfg.auth.key_algorithm, "ed25519");
         assert_eq!(cfg.storage.db_path, PathBuf::from(".rstask/rstask.sqlite"));
+        assert_eq!(cfg.claims.default_ttl_secs, 900);
         assert!(!cfg.p2p.enabled);
         assert_eq!(cfg.p2p.transport, "quic");
     }
@@ -186,11 +208,16 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rstask-cfg-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
-        std::fs::write(&path, "[server]\nport = 8800\n").unwrap();
+        std::fs::write(
+            &path,
+            "[server]\nport = 8800\n[claims]\ndefault_ttl_secs = 7200\n",
+        )
+        .unwrap();
 
         let cfg = Config::load(Some(&path)).unwrap();
         assert_eq!(cfg.server.port, 8800);
-        assert_eq!(cfg.auth.mode, "offline"); // untouched layer keeps default
+        assert_eq!(cfg.claims.default_ttl_secs, 7200);
+        assert_eq!(cfg.auth.mode, "offline");
     }
 
     #[test]
@@ -201,10 +228,17 @@ mod tests {
         let path = dir.join("config.toml");
         std::fs::write(&path, "[server]\nport = 8800\n").unwrap();
 
-        // SAFETY: single-threaded test; env is unset at the end.
-        unsafe { std::env::set_var("RSTASK_SERVER_PORT", "9900") };
+        // SAFETY: access is serialized by ENV_LOCK; env is unset at the end.
+        unsafe {
+            std::env::set_var("RSTASK_SERVER_PORT", "9900");
+            std::env::set_var("RSTASK_CLAIM_TTL_SECS", "10800");
+        }
         let cfg = Config::load(Some(&path)).unwrap();
-        unsafe { std::env::remove_var("RSTASK_SERVER_PORT") };
+        unsafe {
+            std::env::remove_var("RSTASK_SERVER_PORT");
+            std::env::remove_var("RSTASK_CLAIM_TTL_SECS");
+        }
         assert_eq!(cfg.server.port, 9900);
+        assert_eq!(cfg.claims.default_ttl_secs, 10800);
     }
 }

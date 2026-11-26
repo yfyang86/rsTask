@@ -17,8 +17,9 @@ pub use config::Config;
 pub use error::{ConfigError, Error, Result};
 pub use event::{EventId, Signable, StoredEvent};
 pub use models::{
-    Actor, ActorKind, ActorRequest, Claim, Event, Module, Peer, Rejected, ReleaseReason, Role,
-    Roles, Submission, Submitted, Task, TaskDetail, TaskStatus,
+    Actor, ActorKind, ActorRequest, Approved, BoardColumn, BoardTask, Claim, Event, Module, Peer,
+    ProgressNote, Rejected, ReleaseReason, ReviewRelay, Role, Roles, Submission, Submitted, Task,
+    TaskDetail, TaskStatus,
 };
 pub use store::Store;
 pub use sync::{Bucket, LostClaim, Merge, SyncBundle};

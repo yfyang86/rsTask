@@ -14,6 +14,9 @@ db_path = ".rstask/rstask.sqlite"
 markdown_root = ".rstask/content"
 attachment_root = ".rstask/attachments"
 
+[claims]
+default_ttl_secs = 900          # CLI/MCP default; set e.g. 28800 for 8-hour jobs
+
 [p2p]
 enabled = false            # reserved: the `rstask p2p` commands are the switch
 transport = "quic"
